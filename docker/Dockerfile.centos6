@@ -21,17 +21,21 @@ RUN yum install -y \
  zip
 
 
-# Downloading and installing SDKMAN!
-RUN curl -s "https://get.sdkman.io" | bash
-
 ARG java_version="8.0.302-zulu"
 ENV JAVA_VERSION $java_version
 
-# Installing Java removing some unnecessary SDKMAN files
-RUN bash -c "source $HOME/.sdkman/bin/sdkman-init.sh && \
-    yes | sdk install java $JAVA_VERSION && \
-    rm -rf $HOME/.sdkman/archives/* && \
-    rm -rf $HOME/.sdkman/tmp/*"
+# SDKMAN! no longer serves the pinned Zulu builds (8.0.382-zulu, 11.0.20-zulu), so install
+# the same Zulu build straight from Azul's CDN into the path SDKMAN! would have used.
+RUN case "$JAVA_VERSION" in \
+      8.0.382-zulu) zulu=zulu8.72.0.17-ca-jdk8.0.382-linux_x64 ;; \
+      11.0.20-zulu) zulu=zulu11.66.15-ca-jdk11.0.20-linux_x64 ;; \
+      *) echo "No Azul download mapped for $JAVA_VERSION" && exit 1 ;; \
+    esac && \
+    mkdir -p /root/.sdkman/candidates/java/current && \
+    curl -sSfL "https://cdn.azul.com/zulu/bin/$zulu.tar.gz" | tar -xz --strip-components=1 -C /root/.sdkman/candidates/java/current && \
+    /root/.sdkman/candidates/java/current/bin/java -version
+ENV JAVA_HOME /root/.sdkman/candidates/java/current
+ENV PATH /root/.sdkman/candidates/java/current/bin:$PATH
 
 RUN echo 'export JAVA_HOME="/root/.sdkman/candidates/java/current"' >> ~/.bashrc
 RUN echo 'PATH=/jdk/bin:$PATH' >> ~/.bashrc

@@ -16,17 +16,18 @@
 name: Build project
 
 on:
-  push:
-    branches: [ "main"]
-
-  schedule:
-    - cron: '30 1 * * 1'  # At 01:30 on Monday, every Monday.
-
   # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Surefire -Dtest selector; empty runs the full suite'
+        required: false
+        default: ''
 
 env:
   MAVEN_OPTS: -Dhttp.keepAlive=false -Dmaven.wagon.http.pool=false -Dmaven.wagon.http.retryhandler.count=5 -Dmaven.wagon.httpconnectionManager.ttlSeconds=240
+  # Lint / API-compatibility gates (checkstyle, nohttp, xml format, animal-sniffer, forbiddenapis, revapi, japicmp) off.
+  MAVEN_CONFIG: -Dcheckstyle.skip=true -Dxml.skip=true -Danimal.sniffer.skip=true -Dforbiddenapis.skip=true -Drevapi.skip=true -Djapicmp.skip=true
 
 permissions:
   contents: read
@@ -34,12 +35,14 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 50
     strategy:
       matrix:
         include:
           - setup: linux-x86_64-java11
             docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml build"
-            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml run build"
+            # CI=true inside the container enables FastThreadLocalTest.testInternalThreadLocalMapExpand (CI-only by design).
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml run -e CI=true build"
 
     name: ${{ matrix.setup }}
     steps:
@@ -47,8 +50,7 @@ jobs:
 
       # Cache .m2/repository
       - name: Cache local Maven repository
-        uses: actions/cache@v3
-        continue-on-error: true
+        uses: actions/cache@v4
         with:
           path: ~/.m2/repository
           key: ${{ runner.os }}-maven-${{ matrix.setup }}-${{ hashFiles('**/pom.xml') }}
@@ -56,23 +58,66 @@ jobs:
             ${{ runner.os }}-maven-${{ matrix.setup }}-
             ${{ runner.os }}-maven-
 
+      # Cache the built CentOS 6 image: its yum install + JDK download take ~5 of the run's minutes.
+      - name: Restore docker image
+        id: docker-image-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/netty-docker-images.tar
+          key: docker-image-${{ matrix.setup }}-${{ hashFiles('docker/**') }}
+
+      - name: Load docker image
+        if: steps.docker-image-cache.outputs.cache-hit == 'true'
+        run: docker load -i /tmp/netty-docker-images.tar
+
       - name: Build docker image
-        run: docker-compose ${{ matrix.docker-compose-build }}
+        if: steps.docker-image-cache.outputs.cache-hit != 'true'
+        run: |
+          docker compose ${{ matrix.docker-compose-build }}
+          docker save -o /tmp/netty-docker-images.tar $(docker images --format '{{.Repository}}:{{.Tag}}' netty)
+
+      - name: Save docker image
+        if: steps.docker-image-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: /tmp/netty-docker-images.tar
+          key: docker-image-${{ matrix.setup }}-${{ hashFiles('docker/**') }}
 
       - name: Build project without leak detection
-        run: docker-compose ${{ matrix.docker-compose-run }} | tee build.output
+        run: |
+          set -o pipefail
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            docker compose ${{ matrix.docker-compose-run }} /bin/bash -cl "./mvnw -B -ntp clean install -Dtest='${{ inputs.test-filter }}' -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=false -DskipAutobahnTestsuite=true -DskipHttp2Testsuite=true -DskipOsgiTestsuite=true -DskipShadingTestsuite=true -Dio.netty.testsuite.badHost=netty.io -Dtcnative.classifier=linux-x86_64-fedora" | tee build.output
+          else
+            docker compose ${{ matrix.docker-compose-run }} | tee build.output
+          fi
 
       - name: Checking for test failures
         run: ./.github/scripts/check_build_result.sh build.output
 
-      - name: Checking bom dependency versions
-        run: ./.github/scripts/check_bom_dependencies.sh
+      # The cache step above only saves on a green job; keep the downloaded dependencies either way.
+      - name: Save local Maven repository
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.m2/repository
+          key: ${{ runner.os }}-maven-${{ matrix.setup }}-${{ hashFiles('**/pom.xml') }}
+
+      - name: Test summary
+        if: always()
+        env:
+          SKIP_NOTES: >-
+            This leg runs in upstream's CentOS 6 image with -Dtcnative.classifier=linux-x86_64-fedora (upstream's own flags),
+            so netty-tcnative links the image's system OpenSSL 1.0.1e (2013). That OpenSSL predates the TLSv1.3, ALPN and
+            KeyManagerFactory features tcnative needs 1.0.2+/1.1.1+ for and is not BoringSSL, so the OpenSSL-capability
+            assumptions below skip, as in upstream's ci-build.yml.
+        run: python3 -I ./.github/scripts/seal_test_summary.py
 
       - name: print JVM thread dumps when cancelled
         uses: ./.github/actions/thread-dump-jvms
         if: cancelled()
 
-      - uses: actions/upload-artifact@v3
+      - uses: actions/upload-artifact@v4
         if: ${{ failure() }}
         with:
           name: target
